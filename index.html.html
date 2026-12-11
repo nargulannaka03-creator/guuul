@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="kk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code Lilies 🌸</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #hint {
+    position: fixed; left: 16px; bottom: 12px;
+    color: #777; font: 13px/1.4 system-ui, sans-serif; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+// =====================================================
+//  Нүктелерден (particles) құралған 3D лалагүлдер
+//  Сыртқы кітапхана жоқ — тек Canvas 2D + математика
+// =====================================================
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const glow = document.createElement('canvas');
+const gctx = glow.getContext('2d');
+
+let W, H, img, accR, accG, accB;
+function resize() {
+  W = cv.width = innerWidth;
+  H = cv.height = innerHeight;
+  glow.width = W >> 1;
+  glow.height = H >> 1;
+  img = ctx.createImageData(W, H);
+  accR = new Float32Array(W * H);
+  accG = new Float32Array(W * H);
+  accB = new Float32Array(W * H);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- Кездейсоқ сан (seed бар, әр жолы бірдей сурет) ----------
+let seed = 7;
+function rand() {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const rr = (a, b) => a + (b - a) * rand();
+
+// ---------- Вектор көмекшілері ----------
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const clamp01 = t => Math.max(0, Math.min(1, t));
+const mix = (a, b, t) => { t = clamp01(t); return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; };
+
+// w бағытына перпендикуляр екі вектор (u, v) табу
+function basis(w) {
+  w = norm(w);
+  const up = Math.abs(w[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  const u = norm(cross(up, w));
+  const v = cross(w, u);
+  return [u, v, w];
+}
+
+// Квадраттық Безье қисығы
+const bez = (p0, p1, p2, t) => add(add(mul(p0, (1 - t) * (1 - t)), mul(p1, 2 * (1 - t) * t)), mul(p2, t * t));
+const bezD = (p0, p1, p2, t) => add(mul(sub(p1, p0), 2 * (1 - t)), mul(sub(p2, p1), 2 * t));
+
+// ---------- Нүктелер қоймасы ----------
+const TX = [], TY = [], TZ = [];   // соңғы орны
+const SX = [], SY = [], SZ = [];   // ұшып келетін бастапқы орны
+const CR = [], CG = [], CB = [];   // түсі
+const DL = [];                     // қашан пайда болатыны (секунд)
+
+function pt(p, col, delay) {
+  TX.push(p[0]); TY.push(p[1]); TZ.push(p[2]);
+  const a = rand() * Math.PI * 2, b = Math.acos(rr(-1, 1)), r = rr(1.2, 3.2);
+  SX.push(p[0] + r * Math.sin(b) * Math.cos(a));
+  SY.push(p[1] + r * Math.sin(b) * Math.sin(a));
+  SZ.push(p[2] + r * Math.cos(b));
+  const k = rr(0.75, 1.1);
+  CR.push(col[0] * k); CG.push(col[1] * k); CB.push(col[2] * k);
+  DL.push(delay);
+}
+
+// ---------- Түстер ----------
+const PINK  = [0.95, 0.16, 0.45];
+const WHITE = [1.00, 0.86, 0.93];
+const CRIM  = [0.50, 0.02, 0.14];
+const LIME  = [0.75, 0.92, 0.30];
+const GREEN = [0.16, 0.62, 0.24];
+
+// ---------- Жапырақшаның (petal) қисығы: түбінен шығып, ұшы артқа иіледі ----------
+const CURVE = [];
+(function () {
+  let R = 0, A = 0; const N = 80;
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const th = 0.95 - 2.1 * Math.pow(t, 1.4);
+    CURVE.push({ R, A, th });
+    R += Math.cos(th) / N;
+    A += Math.sin(th) / N;
+  }
+})();
+function curveAt(t) {
+  const f = t * 80, i = Math.min(79, Math.floor(f)), k = f - i, a = CURVE[i], b = CURVE[i + 1];
+  return { R: a.R + (b.R - a.R) * k, A: a.A + (b.A - a.A) * k, th: a.th + (b.th - a.th) * k };
+}
+
+// ---------- Лалагүл ----------
+function addLily(c, dir, size, rot, d0) {
+  const [u, v, w] = basis(dir);
+
+  // 6 жапырақша
+  for (let k = 0; k < 6; k++) {
+    const phi = rot + k * Math.PI / 3 + rr(-0.08, 0.08);
+    const outer = k % 2 === 0;
+    const L = size * (outer ? 1.0 : 0.94);
+    const Wd = size * (outer ? 0.24 : 0.32);
+    const rad = add(mul(u, Math.cos(phi)), mul(v, Math.sin(phi)));
+    const tan = add(mul(u, -Math.sin(phi)), mul(v, Math.cos(phi)));
+    const twist = rr(-0.15, 0.15);
+
+    // қою қызыл дақтар
+    const spots = [];
+    for (let s = 0; s < 30; s++) spots.push([rr(0.12, 0.62), rr(-0.75, 0.75), rr(0.010, 0.026) * size]);
+
+    let n = 0; const NP = 4200;
+    while (n < NP) {
+      const t = rand(), s = rr(-1, 1);
+      const prof = Math.pow(Math.sin(Math.PI * Math.pow(t, 0.7)), 0.8); // ені
+      if (rand() > prof) continue;
+      n++;
+
+      const cu = curveAt(t);
+      const lat = s * Wd * prof;
+      const off = size * (0.12 * s * s * prof + 0.025 * Math.sin(t * 26 + s * 3) * Math.pow(Math.abs(s), 3)) + twist * lat * t;
+      const nR = -Math.sin(cu.th), nA = Math.cos(cu.th);
+      const r = L * cu.R + off * nR;
+      const a = L * cu.A + off * nA;
+      const p = add(add(c, add(mul(rad, r), mul(w, a))), mul(tan, lat));
+
+      // түсі
+      const as = Math.abs(s);
+      let col = PINK;
+      if (as > 0.78) col = mix(PINK, WHITE, (as - 0.78) / 0.22);
+      if (as < 0.18 && t < 0.55) col = mix(col, LIME, (1 - as / 0.18) * (1 - t / 0.55));
+      if (t < 0.08) col = mix(col, LIME, 1 - t / 0.08);
+      for (const sp of spots) {
+        const dx = (t - sp[0]) * L, dy = (s - sp[1]) * Wd * prof;
+        if (dx * dx + dy * dy < sp[2] * sp[2]) { col = CRIM; break; }
+      }
+      if (t > 0.92) col = mix(col, WHITE, 0.3);
+
+      pt(p, col, d0 + t * 1.6 + rr(0, 0.4));
+    }
+  }
+
+  // 6 аталық (stamen)
+  for (let k = 0; k < 6; k++) {
+    const phi = rot + k * Math.PI / 3 + Math.PI / 6 + rr(-0.2, 0.2);
+    const rad = add(mul(u, Math.cos(phi)), mul(v, Math.sin(phi)));
+    const tan = add(mul(u, -Math.sin(phi)), mul(v, Math.cos(phi)));
+    const Ls = size * rr(0.6, 0.75), el = rr(0.55, 0.8);
+    const at = t => add(c, add(mul(rad, Ls * t * Math.cos(el)), mul(w, Ls * t * Math.sin(el) - 0.15 * Ls * t * t)));
+    for (let i = 0; i < 220; i++) {
+      const t = rand();
+      const p = add(at(t), [rr(-1, 1) * 0.003, rr(-1, 1) * 0.003, rr(-1, 1) * 0.003]);
+      pt(p, mix([0.7, 0.9, 0.6], [0.95, 0.85, 0.7], t), d0 + 1.2 + t * 0.6);
+    }
+    const tip = at(1);
+    for (let i = 0; i < 260; i++) {               // тозаңқап (anther)
+      const a = rr(-1, 1), b = rand() * Math.PI * 2, rr2 = Math.sqrt(1 - a * a);
+      const p = add(tip, add(mul(tan, a * size * 0.07), add(mul(rad, rr2 * Math.cos(b) * size * 0.02), mul(w, rr2 * Math.sin(b) * size * 0.02))));
+      pt(p, [0.88, 0.32, 0.08], d0 + 1.9 + rr(0, 0.3));
+    }
+  }
+
+  // аналық (pistil)
+  const rad0 = u, Lp = size * 0.82, elp = 0.95;
+  const atP = t => add(c, add(mul(rad0, Lp * t * Math.cos(elp)), mul(w, Lp * t * Math.sin(elp) - 0.1 * Lp * t * t)));
+  for (let i = 0; i < 300; i++) {
+    const t = rand();
+    pt(add(atP(t), [rr(-1, 1) * 0.004, rr(-1, 1) * 0.004, rr(-1, 1) * 0.004]), [0.55, 0.85, 0.45], d0 + 1.2 + t * 0.6);
+  }
+  const st = atP(1);
+  for (let i = 0; i < 200; i++) {
+    const a = rand() * Math.PI * 2, b = Math.acos(rr(-1, 1)), r = size * 0.035 * Math.cbrt(rand());
+    pt(add(st, [r * Math.sin(b) * Math.cos(a), r * Math.sin(b) * Math.sin(a), r * Math.cos(b)]), [0.7, 0.95, 0.6], d0 + 1.9);
+  }
+}
+
+// ---------- Сабақ (tube) ----------
+function addTube(p0, p1, p2, r0, r1, n, col, d0, dur) {
+  for (let i = 0; i < n; i++) {
+    const t = rand();
+    const q = bez(p0, p1, p2, t);
+    const [a, b] = basis(bezD(p0, p1, p2, t));
+    const ang = rand() * Math.PI * 2, r = r0 + (r1 - r0) * t;
+    const p = add(q, add(mul(a, Math.cos(ang) * r), mul(b, Math.sin(ang) * r)));
+    pt(p, mul(col, 0.6 + 0.4 * Math.cos(ang)), d0 + t * dur + rr(0, 0.2));
+  }
+}
+
+// ---------- Жапырақ (leaf) ----------
+function addLeaf(base, dir, len, wid, n, d0) {
+  dir = norm(dir);
+  const side = norm(cross(dir, [0, 0, 1]));
+  const nrm = norm(cross(dir, side));
+  let k = 0;
+  while (k < n) {
+    const t = rand(), s = rr(-1, 1);
+    const prof = Math.sin(Math.PI * Math.pow(t, 0.6));
+    if (rand() > prof) continue;
+    k++;
+    const along = add(mul(dir, len * t), [0, -len * 0.35 * t * t, 0]);
+    const p = add(add(base, along), add(mul(side, s * wid * prof), mul(nrm, 0.25 * wid * s * s * prof)));
+    let col = Math.abs(s) < 0.06 ? [0.5, 0.85, 0.4] : mix(GREEN, [0.08, 0.38, 0.14], Math.abs(s));
+    pt(p, col, d0 + t * 1.0 + rr(0, 0.2));
+  }
+}
+
+// ---------- Бүршік (bud) ----------
+function addBud(base, dir, len, rad, n, d0, open) {
+  const [u, v, w] = basis(dir);
+  for (let i = 0; i < n; i++) {
+    const t = rand(), ang = rand() * Math.PI * 2;
+    let r = rad * Math.pow(Math.sin(Math.PI * Math.pow(t, 0.55)), 0.8);
+    r *= 1 - 0.15 * Math.pow(Math.abs(Math.cos(ang * 1.5)), 8);   // қырлары
+    const p = add(base, add(mul(w, len * t), add(mul(u, Math.cos(ang) * r), mul(v, Math.sin(ang) * r))));
+    pt(p, mix([0.35, 0.75, 0.3], [0.92, 0.3, 0.55], t * open), d0 + t * 0.8 + rr(0, 0.2));
+  }
+}
+
+// =====================================================
+//  САХНА
+// =====================================================
+function buildScene() {
+  seed = 7;
+  for (const arr of [TX, TY, TZ, SX, SY, SZ, CR, CG, CB, DL]) arr.length = 0;
+
+  // негізгі сабақ
+  addTube([0.05, -1.7, 0], [-0.05, -0.4, 0.05], [0.05, 0.75, -0.05], 0.022, 0.012, 6000, GREEN, 0, 1.5);
+
+  // гүлдер
+  const flowers = [
+    { c: [-0.50, 0.55, 0.15], d: [-0.35, 0.55, 0.75], from: [0.00, 0.25, 0], ctrl: [-0.25, 0.35, 0.05], delay: 2.0 },
+    { c: [ 0.50, 0.20, 0.10], d: [ 0.45, 0.25, 0.85], from: [0.02, -0.05, 0], ctrl: [ 0.30, 0.00, 0.05], delay: 2.3 },
+    { c: [-0.42, -0.50, 0.20], d: [-0.30, -0.15, 0.95], from: [-0.02, -0.75, 0], ctrl: [-0.25, -0.75, 0.10], delay: 2.6 },
+  ];
+  for (const f of flowers) {
+    const dn = norm(f.d);
+    addTube(f.from, f.ctrl, sub(f.c, mul(dn, 0.05)), 0.012, 0.010, 1500, GREEN, 1.0, 0.9);
+    addLily(f.c, dn, 0.58, rr(0, Math.PI), f.delay);
+  }
+
+  // бүршіктер
+  addBud([0.05, 0.75, -0.05], [0.1, 1, 0], 0.42, 0.07, 3200, 2.0, 0.6);
+  addTube([0.02, -0.40, 0], [0.35, -0.35, 0], [0.45, -0.55, 0], 0.010, 0.008, 1200, GREEN, 1.2, 0.8);
+  addBud([0.45, -0.55, 0], [0.4, -0.5, 0.3], 0.30, 0.055, 2400, 2.1, 0.3);
+
+  // жапырақтар
+  addLeaf([0.02, -1.00, 0], [0.6, 0.5, 0.3], 0.55, 0.07, 3000, 1.2);
+  addLeaf([0.00, -1.25, 0], [-0.6, 0.45, 0.2], 0.50, 0.07, 3000, 1.3);
+  addLeaf([0.03, -0.20, 0], [0.5, 0.6, -0.4], 0.40, 0.06, 2400, 1.5);
+}
+buildScene();
+
+// =====================================================
+//  БАСҚАРУ (тышқан / пернетақта)
+// =====================================================
+let yaw = 0, pitch = 0.1, zoom = 1, drag = false, lx = 0, ly = 0;
+let t0 = performance.now(), lastT = t0;
+
+cv.addEventListener('pointerdown', e => { drag = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  yaw += (e.clientX - lx) * 0.008;
+  pitch = Math.max(-1.2, Math.min(1.2, pitch + (e.clientY - ly) * 0.008));
+  lx = e.clientX; ly = e.clientY;
+});
+cv.addEventListener('pointerup', () => drag = false);
+cv.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.5, Math.min(3, zoom * Math.exp(-e.deltaY * 0.001))); }, { passive: false });
+const regrow = () => { t0 = performance.now(); };
+cv.addEventListener('dblclick', regrow);
+addEventListener('keydown', e => { if (e.key === 'r' || e.key === 'R') regrow(); });
+
+// жарықтықты тез есептеу үшін кесте
+const LUT = new Uint8ClampedArray(1024);
+for (let i = 0; i < 1024; i++) LUT[i] = 255 * (1 - Math.exp(-(i / 256) * 1.6));
+
+// =====================================================
+//  СУРЕТ САЛУ ЦИКЛІ
+// =====================================================
+function frame(now) {
+  const dt = (now - lastT) / 1000; lastT = now;
+  if (!drag) yaw += dt * 0.25;               // өздігінен айналу
+  const time = (now - t0) / 1000;
+
+  accR.fill(0); accG.fill(0); accB.fill(0);
+
+  const cY = Math.cos(yaw), sY = Math.sin(yaw), cP = Math.cos(pitch), sP = Math.sin(pitch);
+  const F = Math.min(W, H) * 0.95 * zoom, hx = W / 2, hy = H / 2, CAM = 3.4;
+  const N = TX.length;
+
+  for (let i = 0; i < N; i++) {
+    let pr = (time - DL[i]) / 1.4;
+    if (pr <= 0) continue;
+    if (pr > 1) pr = 1;
+    const e = 1 - Math.pow(1 - pr, 3);
+
+    const x = SX[i] + (TX[i] - SX[i]) * e;
+    const y = SY[i] + (TY[i] - SY[i]) * e + 0.2;
+    const z = SZ[i] + (TZ[i] - SZ[i]) * e;
+
+    const x1 = x * cY + z * sY, z1 = -x * sY + z * cY;
+    const y1 = y * cP - z1 * sP, z2 = y * sP + z1 * cP;
+    const zc = CAM - z2;
+    if (zc < 0.3) continue;
+
+    const f = F / zc;
+    const sx = hx + x1 * f, sy = hy - y1 * f;
+    const ix = Math.floor(sx), iy = Math.floor(sy);
+    if (ix < 0 || iy < 0 || ix >= W - 1 || iy >= H - 1) continue;
+
+    const b = 0.55 * e * (CAM / zc) * (CAM / zc);
+    const fx = sx - ix, fy = sy - iy;
+    const w00 = (1 - fx) * (1 - fy) * b, w10 = fx * (1 - fy) * b, w01 = (1 - fx) * fy * b, w11 = fx * fy * b;
+    const j = iy * W + ix, r = CR[i], g = CG[i], bl = CB[i];
+    accR[j] += r * w00; accG[j] += g * w00; accB[j] += bl * w00;
+    accR[j + 1] += r * w10; accG[j + 1] += g * w10; accB[j + 1] += bl * w10;
+    accR[j + W] += r * w01; accG[j + W] += g * w01; accB[j + W] += bl * w01;
+    accR[j + W + 1] += r * w11; accG[j + W + 1] += g * w11; accB[j + W + 1] += bl * w11;
+  }
+
+  const d = img.data, P = W * H;
+  for (let j = 0, k = 0; j < P; j++, k += 4) {
+    d[k]     = LUT[Math.min(1023, (accR[j] * 256) | 0)];
+    d[k + 1] = LUT[Math.min(1023, (accG[j] * 256) | 0)];
+    d[k + 2] = LUT[Math.min(1023, (accB[j] * 256) | 0)];
+    d[k + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // жұмсақ жарқырау (glow)
+  gctx.clearRect(0, 0, glow.width, glow.height);
+  gctx.drawImage(cv, 0, 0, glow.width, glow.height);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.6;
+  ctx.filter = 'blur(6px)';
+  ctx.drawImage(glow, 0, 0, W, H);
+  ctx.restore();
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
